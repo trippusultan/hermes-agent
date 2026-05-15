@@ -194,3 +194,93 @@ def test_pending_input_commands_includes_goal(server):
     """Guard: _PENDING_INPUT_COMMANDS must list 'goal' — removing it would
     silently re-break the TUI."""
     assert "goal" in server._PENDING_INPUT_COMMANDS
+
+
+def test_goal_done_flag_stores_verification_cmd(server, session):
+    """--done <cmd> should end up as state.verification_cmd."""
+    sid, session_key, _ = session
+    r = _call(server, "command.dispatch", name="goal",
+              arg="build the rocket --done npm test && npm run build",
+              session_id=sid)
+    result = r["result"]
+    assert result["type"] == "send"
+    # Message is the clean goal text (flags stripped for the agent loop)
+    assert result.get("message", "") == "build the rocket"
+
+    from hermes_cli.goals import GoalManager
+    mgr = GoalManager(session_key)
+    state = mgr.state
+    assert state is not None
+    assert state.verification_cmd == "npm test && npm run build"
+    assert "--done" not in state.goal
+
+
+def test_goal_timeout_flag_sets_max_turns(server, session):
+    """--timeout 90 should override the 20-turn default."""
+    sid, session_key, _ = session
+    _call(server, "command.dispatch", name="goal",
+          arg="ship it --timeout 90", session_id=sid)
+
+    from hermes_cli.goals import GoalManager
+    mgr = GoalManager(session_key)
+    assert mgr.state is not None
+    assert mgr.state.max_turns == 90
+
+
+def test_goal_done_and_timeout_together(server, session):
+    """Both flags should work on the same command."""
+    sid, session_key, _ = session
+    _call(server, "command.dispatch", name="goal",
+          arg="make it work --done pytest -q --timeout 60",
+          session_id=sid)
+
+    from hermes_cli.goals import GoalManager
+    mgr = GoalManager(session_key)
+    assert mgr.state.max_turns == 60
+    assert mgr.state.verification_cmd == "pytest -q"
+
+
+def test_goal_verification_pass_marks_done(server, session, tmp_path):
+    """Mocked judge + --done cmd exit 0 → goal marked done."""
+    import unittest.mock as _mock
+
+    sid, session_key, _ = session
+    _call(server, "command.dispatch", name="goal",
+          arg="complete the task --done true",
+          session_id=sid)
+
+    from hermes_cli.goals import GoalManager, judge_goal as _real_judge
+    mgr = GoalManager(session_key)
+    assert mgr.state.verification_cmd == "true"
+
+    # Mock the judge to return DONE (simulating agent completed the goal)
+    with _mock.patch("hermes_cli.goals.judge_goal", return_value=("done", "mock done", False)):
+        decision = mgr.evaluate_after_turn("done — here is the deliverable.")
+
+    assert decision["verdict"] == "done"
+    assert decision["status"] == "done"
+    assert mgr.state.status == "done"
+    assert mgr.state.verification_cmd is not None   # persists on final state
+
+
+def test_goal_verification_fail_keeps_looping(server, session):
+    """Mock judge DONE + --done 'false' exits 1 → stays active, loops on."""
+    import unittest.mock as _mock
+
+    sid, session_key, _ = session
+    _call(server, "command.dispatch", name="goal",
+          arg="complete the task --done false",
+          session_id=sid)
+
+    from hermes_cli.goals import GoalManager
+    mgr = GoalManager(session_key)
+    assert mgr.state.verification_cmd == "false"
+
+    with _mock.patch("hermes_cli.goals.judge_goal", return_value=("done", "mock done", False)):
+        decision = mgr.evaluate_after_turn("done — here is the deliverable.")
+
+    # Verification fails (false exits 1) → should_continue=True, status stays active
+    assert decision["verdict"] == "continue"
+    assert decision["should_continue"] is True
+    assert mgr.state.status == "active"
+    assert "verification failed" in (mgr.state.last_reason or "").lower()

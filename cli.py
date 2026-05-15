@@ -8228,13 +8228,47 @@ class HermesCLI:
             return
 
         # Otherwise treat the arg as the goal text.
+        import re as _re
+        raw_goal  = arg
+        done_cmd  = None
+        timeout_s = None
+
+        # Extract --done <command> (non-greedy, stops at --timeout or EOL)
+        _m = _re.search(r'(?i) --done\s+([\s\S]+?)(?=\s+--timeout\b|\s*$)', raw_goal)
+        if _m:
+            done_cmd  = _m.group(1).strip()
+            raw_goal  = raw_goal[:_m.start()] + raw_goal[_m.end():]
+
+        # Extract --timeout <seconds>
+        _m2 = _re.search(r'(?i) --timeout\s+(\d+)', raw_goal)
+        if _m2:
+            timeout_s = int(_m2.group(1))
+            raw_goal   = raw_goal[:_m2.start()] + raw_goal[_m2.end():]
+
+        clean_goal = raw_goal.strip()
         try:
-            state = mgr.set(arg)
+            state = mgr.set(clean_goal, max_turns=timeout_s)
         except ValueError as exc:
             _cprint(f"  Invalid goal: {exc}")
             return
 
+        # If --done was given, stash it on state and persist immediately.
+        if done_cmd:
+            state.verification_cmd = done_cmd
+            try:
+                save_goal(getattr(self, "session_id", "") or "", state)
+            except Exception:
+                pass
+
+        budget_label = f"{state.max_turns}-turn budget" + (f" / --done check{' ' if done_cmd else ' '}" if True else "").strip()
         _cprint(f"  ⊙ Goal set ({state.max_turns}-turn budget): {state.goal}")
+        if done_cmd:
+            _cprint(f"  {_DIM}  └─ verification: {done_cmd}{_RST}")
+        _cprint(
+            f"  {_DIM}After each turn, a judge model will check if the goal is done. "
+            f"Hermes keeps working until it is, you pause/clear it, or the budget is "
+            f"exhausted. Use /goal status, /goal pause, /goal resume, /goal clear.{_RST}"
+        )
         _cprint(
             f"  {_DIM}After each turn, a judge model will check if the goal is done. "
             f"Hermes keeps working until it is, you pause/clear it, or the budget is "

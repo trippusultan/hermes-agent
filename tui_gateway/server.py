@@ -4630,9 +4630,30 @@ def _(rid, params: dict) -> dict:
 
         # Otherwise — treat the remaining text as the new goal.
         try:
-            state = mgr.set(arg)
+            raw_goal  = arg
+            done_cmd  = None
+            timeout_s = None
+            import re as _re
+            _m = _re.search(r'(?i) --done\s+([\s\S]+?)(?=\s+--timeout\b|\s*$)', raw_goal)
+            if _m:
+                done_cmd  = _m.group(1).strip()
+                raw_goal  = raw_goal[:_m.start()] + raw_goal[_m.end():]
+            _m2 = _re.search(r'(?i) --timeout\s+(\d+)', raw_goal)
+            if _m2:
+                timeout_s = int(_m2.group(1))
+                raw_goal   = raw_goal[:_m2.start()] + raw_goal[_m2.end():]
+
+            state = mgr.set(raw_goal.strip(), max_turns=timeout_s)
         except ValueError as exc:
             return _err(rid, 4004, f"invalid goal: {exc}")
+
+        if done_cmd:
+            state.verification_cmd = done_cmd
+            try:
+                from hermes_cli.goals import save_goal as _sv
+                _sv(sid_key, state)
+            except Exception:
+                pass
 
         notice = (
             f"⊙ Goal set ({state.max_turns}-turn budget): {state.goal}\n"

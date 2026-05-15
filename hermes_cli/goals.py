@@ -146,9 +146,17 @@ class GoalState:
     # them into the verdict. Backwards-compatible: defaults to empty so
     # old state_meta rows load unchanged.
     subgoals: List[str] = field(default_factory=list)
+    verification_cmd: Optional[str] = None    # --done command: must exit 0 for DONE
+    done_note: Optional[str] = None           # extra context from arg parse
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=False)
+        d = asdict(self)
+        # Backward-compat: only emit new fields when they are set.
+        if not d.get("verification_cmd"):
+            d.pop("verification_cmd", None)
+        if not d.get("done_note"):
+            d.pop("done_note", None)
+        return json.dumps(d, ensure_ascii=False)
 
     @classmethod
     def from_json(cls, raw: str) -> "GoalState":
@@ -169,6 +177,8 @@ class GoalState:
             paused_reason=data.get("paused_reason"),
             consecutive_parse_failures=int(data.get("consecutive_parse_failures", 0) or 0),
             subgoals=subgoals,
+        verification_cmd=data.get("verification_cmd") or None,
+        done_note=data.get("done_note") or None,
         )
 
     # --- subgoals helpers -------------------------------------------------
@@ -627,6 +637,34 @@ class GoalManager:
             state.consecutive_parse_failures = 0
 
         if verdict == "done":
+            # ── Verification gate: never trust the worker's self-report ──
+            #   If --done <cmd> was defined, run it now.  Exit 0 = contract
+            #   satisfied.  Non-zero = keep looping (judge re-fires next turn).
+            if state.verification_cmd:
+                import subprocess as _subprocess
+                try:
+                    _result = _subprocess.run(
+                        state.verification_cmd,
+                        shell=True, capture_output=True,
+                        text=True, timeout=60,
+                    )
+                except Exception as exc:
+                    _result = None
+                if _result is None or _result.returncode != 0:
+                    state.last_reason = (
+                        f"verification failed (exit {_result.returncode if _result else 'error'}). "
+                        f"Output: {(_result.stdout + _result.stderr)[:200] if _result else str(exc)}"
+                    )
+                    save_goal(self.session_id, state)
+                    return {
+                        "status": "active",
+                        "should_continue": True,
+                        "continuation_prompt": self.next_continuation_prompt(),
+                        "verdict": "continue",
+                        "reason": state.last_reason,
+                        "message": f"↻ Verification failed — continuing ({state.turns_used}/{state.max_turns}): {state.last_reason}",
+                    }
+
             state.status = "done"
             save_goal(self.session_id, state)
             return {
